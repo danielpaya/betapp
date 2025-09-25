@@ -27,11 +27,26 @@
       "expo-router",
       [
         "expo-splash-screen",
+        { "image": "./assets/images/splash-icon.png", 
+        "imageWidth": 200, 
+        "resizeMode": "contain", 
+        "backgroundColor": "#ffffff" }
+      ],
+      "expo-font",
+      "expo-web-browser",
+
+      [
+        "expo-image-picker",
         {
-          "image": "./assets/images/splash-icon.png",
-          "imageWidth": 200,
-          "resizeMode": "contain",
-          "backgroundColor": "#ffffff"
+          "photosPermission": "Permite a la app acceder a tus fotos.",
+          "cameraPermission": "Permite a la app usar la cámara para tomar tu foto de perfil."
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Permite a la app usar la cámara.",
+          "microphonePermission": "Permite a la app usar el micrófono al grabar video (no se usa en tu perfil)."
         }
       ]
     ],
