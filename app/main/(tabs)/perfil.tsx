@@ -1,22 +1,86 @@
 // app/main/(tabs)/perfil.tsx
-import React, { useMemo, useState, useCallback } from 'react';
+import React, { useMemo, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'expo-router';
-import {
-  SafeAreaView, View, Text, StyleSheet, Pressable, Switch, Modal, TextInput, Alert, Image
+import * as Haptics from 'expo-haptics';
+import { 
+  View, 
+  Text, 
+  StyleSheet, 
+  Pressable, 
+  Switch, 
+  Modal, 
+  TextInput, 
+  Alert, 
+  Image, 
+  ScrollView, 
+  KeyboardAvoidingView, 
+  Platform,
+  Vibration, 
+  InteractionManager
 } from 'react-native';
 import AntDesign from '@expo/vector-icons/AntDesign';
-import Ionicons from '@expo/vector-icons/Ionicons';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
-import { useAuth } from '../../contexts/AuthContext';
-import { useTheme } from "../../contexts/ThemeContext";
+import { useAuth } from '../../../contexts/AuthContext';
+import { useTheme } from "../../../contexts/ThemeContext";
+import BellHistoryRow from '../../../components/BellHistoryRow';
 import * as ImagePicker from 'expo-image-picker';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import ListItem from '../../../components/ui/ListItem';
+import BellLottie, { BellLottieHandle } from '../../../components/icons/BellLottie';
+import Ionicons from '@expo/vector-icons/Ionicons'; // para el chevron (derecha)
 
 export default function PerfilScreen() {
   const router = useRouter();
   const { user, profile, deposit, withdraw, updateProfile, logout, setDarkMode, uploadAvatar } = useAuth();
 
+  const openVideo = () => {
+    setTimeout(() => router.push('/main/(modals)/video'), 150);
+  };
+
+  const hapticTap = async () => {
+    try {
+      // iOS y Android (dispositivo físico). En simuladores suele NO sentirse.
+      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    } catch {}
+    // Fallback para Android si Haptics no se siente o el device es básico
+    if (Platform.OS === 'android') Vibration.vibrate(100);
+  };
+
+
+  const openHistory = useCallback(() => {
+    // 1) haptic inmediato
+    hapticTap();
+
+    // 2) (opcional) animar campana
+    bellRef.current?.play?.();
+
+    // 3) Dejar que se vea el press y navegar después de un frame + ~150ms
+    //    (evitamos el API deprecado usando requestAnimationFrame)
+    requestAnimationFrame(() => {
+      setTimeout(() => {
+        router.push('/main/(modals)/history');
+      }, 1000);
+    });
+  }, [router]);
+
+
+
+  const isAdmin = profile?.role === 'ADMIN';
+
   const { theme } = useTheme();
   const styles = useMemo(() => makeStyles(theme), [theme]);
+
+  // --- helpers de formato COP ---
+  const parseDigits = (s: string) => s.replace(/[^\d]/g, '');             // "450.000" -> "450000"
+  const formatCOPInput = (s: string) => {
+    const d = parseDigits(s);
+    if (!d) return '';
+    return d.replace(/\B(?=(\d{3})+(?!\d))/g, '.');                       // "450000" -> "450.000"
+  };
+
+  const bellRef = useRef<BellLottieHandle>(null);
+
 
   // Nombre mostrado (usa profile si existe, si no metadata de auth)
   const displayName = useMemo(() => {
@@ -43,6 +107,14 @@ export default function PerfilScreen() {
   const [emailOn, setEmailOn] = useState(true);
   const darkOn = Boolean(profile?.dark_mode);
 
+  // Estado local para mostrar la foto recién tomada (preview)
+  const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
+
+  // Si llega una URL desde el perfil (Supabase), dejamos de usar el preview local
+  React.useEffect(() => {
+    if (profile?.avatar_url) setAvatarPreview(null);
+  }, [profile?.avatar_url]);
+
   const onToggleDark = useCallback(async (v: boolean) => {
     try {
       await setDarkMode(v);   // actualiza BD + context.profile.dark_mode
@@ -54,21 +126,30 @@ export default function PerfilScreen() {
   // ------ CAMARA ------ //
 
   const takePhoto = async () => {
-  const perm = await ImagePicker.requestCameraPermissionsAsync();
+    const perm = await ImagePicker.requestCameraPermissionsAsync();
     if (!perm.granted) {
       Alert.alert('Permiso requerido', 'Activa el permiso de cámara para tomar tu foto de perfil.');
       return;
     }
+
     const result = await ImagePicker.launchCameraAsync({
       mediaTypes: ImagePicker.MediaTypeOptions.Images,
       allowsEditing: true,
       aspect: [1, 1],
       quality: 0.85,
     });
+
     if (!result.canceled && result.assets?.length) {
-      await uploadAvatar(result.assets[0].uri);
+      const localUri = result.assets[0].uri;
+      setAvatarPreview(localUri); // se ve de inmediato
+      try {
+        await uploadAvatar(localUri); // sube en segundo plano
+      } catch (e: any) {
+        Alert.alert('No se pudo subir la foto', e?.message ?? 'Error desconocido');
+      }
     }
   };
+
 
   const pickFromLibrary = async () => {
     const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -83,8 +164,15 @@ export default function PerfilScreen() {
       quality: 0.85,
     });
     if (!result.canceled && result.assets?.length) {
-      await uploadAvatar(result.assets[0].uri);
+      const localUri = result.assets[0].uri;
+      setAvatarPreview(localUri); // se ve de inmediato
+      try {
+        await uploadAvatar(localUri);
+      } catch (e: any) {
+        Alert.alert('No se pudo subir la imagen', e?.message ?? 'Error desconocido');
+      }
     }
+
   };
 
   // ------ FIN CAMARA ------ //
@@ -96,27 +184,32 @@ export default function PerfilScreen() {
 
   const onConfirmMoney = async () => {
     const raw = String(amountText ?? '').trim();
-    const normalized = raw.replace(/[^\d.,-]/g, '').replace(',', '.');
-    const amount = Number(normalized);
+    const digits = parseDigits(raw);            // "450.000" -> "450000"
+    const amount = parseInt(digits || '0', 10); // 450000 (entero en COP)
 
-    if (!normalized || Number.isNaN(amount) || !isFinite(amount)) {
-      Alert.alert('Monto inválido', 'Ingresa un número válido.');
-      return;
-    }
-    if (amount <= 0) {
-      Alert.alert('Monto inválido', 'Debe ser mayor que 0.');
+    // Validaciones
+    if (!digits || Number.isNaN(amount) || amount <= 0) {
+      Alert.alert('Monto inválido', 'Ingresa un número mayor que 0.');
       return;
     }
 
     try {
       if (modalVisible === 'deposit') {
-        await deposit(amount);
+        await deposit(amount, {
+          source: 'PROFILE',
+          kind: 'DEPOSIT',
+          idempotencyKey: `profile:deposit:${Date.now()}`,
+        });
       } else if (modalVisible === 'withdraw') {
         if (amount > saldo) {
           Alert.alert('Saldo insuficiente', 'No puedes retirar más que tu saldo actual.');
           return;
         }
-        await withdraw(amount);
+        await withdraw(amount, {
+          source: 'PROFILE',
+          kind: 'WITHDRAW',
+          idempotencyKey: `profile:withdraw:${Date.now()}`,
+        });
       }
       closeMoneyModal();
     } catch (e: any) {
@@ -125,6 +218,7 @@ export default function PerfilScreen() {
     }
   };
 
+
   // ===== MODAL DE EDICIÓN DE PERFIL =====
   const [editOpen, setEditOpen] = useState(false);
   const [nameInput, setNameInput] = useState('');
@@ -132,12 +226,6 @@ export default function PerfilScreen() {
   const [genderSel, setGenderSel] = useState<'male' | 'female' | 'other' | ''>('');
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // Preview del avatar
-  const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
-
-  React.useEffect(() => {
-    if (profile?.avatar_url) setAvatarPreview(null);
-  }, [profile?.avatar_url]);
 
   const openEdit = () => {
     // Pre-cargamos lo actual como referencia visual; si el usuario borra y deja vacío, NO se actualiza
@@ -201,98 +289,154 @@ export default function PerfilScreen() {
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: theme.background }}>
-      {/* Header */}
-      <View style={styles.header}>
-        <Pressable
-          style={styles.avatar}
-          onPress={takePhoto}           // tap corto: cámara
-          onLongPress={pickFromLibrary} // mantener: galería
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <ScrollView
+          contentContainerStyle={{ paddingBottom: 24 }} // margen bajo para respirar
+          showsVerticalScrollIndicator={false}
         >
-          {profile?.avatar_url ? (
-            <Image
-              source={{ uri: profile.avatar_url }}
-              style={{ width: 44, height: 44, borderRadius: 22 }}
-              resizeMode="cover"
+          {/* Header */}
+          <View style={styles.header}>
+            <Pressable
+              style={styles.avatar}
+              onPress={takePhoto}           // tap corto: cámara
+              onLongPress={pickFromLibrary} // mantener: galería
+              hitSlop={10}
+            >
+              {(() => {
+                const avatarUri = avatarPreview ?? profile?.avatar_url ?? null; // prioriza preview local
+                if (avatarUri) {
+                  return (
+                    <Image
+                      source={{ uri: avatarUri }}
+                      style={{ width: 44, height: 44, borderRadius: 22 }}
+                      resizeMode="cover"
+                    />
+                  );
+                }
+                return <MaterialCommunityIcons name="face-man-profile" size={28} color="white" />;
+              })()}
+            </Pressable>
+
+            <View style={{ flex: 1 }}>
+              <Text style={styles.name}>{displayName}</Text>
+              <Text style={styles.mail}>{user?.email}</Text>
+            </View>
+            <Pressable style={styles.edit} onPress={openEdit}>
+              <AntDesign name="edit" size={16} color={theme.primary} />
+              <Text style={styles.editText}>Editar</Text>
+            </Pressable>
+          </View>
+
+          {/* Resumen */}
+          <View style={styles.rowCards}>
+            <View style={styles.cardSmall}>
+              <Text style={styles.caption}>Saldo</Text>
+              <Text style={styles.amount}>{saldoFmt}</Text>
+            </View>
+
+            <Pressable style={[styles.cardSmall, styles.cardPrimary]} onPress={() => setModalVisible('deposit')}>
+              <Ionicons name="card-outline" size={18} color="white" />
+              <Text style={styles.cardPrimaryText}>Depositar</Text>
+            </Pressable>
+
+            <Pressable style={[styles.cardSmall, styles.cardGhost]} onPress={() => setModalVisible('withdraw')}>
+              <Ionicons name="cash-outline" size={18} color={theme.primary} />
+              <Text style={styles.cardGhostText}>Retirar</Text>
+            </Pressable>
+          </View>
+
+          {/* Listado (decorativo) */}
+          <View style={{ paddingHorizontal: 16, gap: 10 }}>
+            <ProfileListItem
+              icon={
+                <View
+                  style={{
+                    width: 36, height: 36, borderRadius: 18,
+                    borderWidth: 1, borderColor: theme.primarySoft,
+                    alignItems: 'center', justifyContent: 'center',
+                    backgroundColor: theme.isDark ? '#0f2231' : '#EEF7F1',
+                  }}
+                >
+                  <BellLottie ref={bellRef} size={28} />
+                </View>
+              }
+              title="Historial de apuestas"
+              subtitle="Revisa tus tickets y estados"
+              right={<Ionicons name="chevron-forward" size={18} color={theme.subtext} />}
+              onPress={openHistory}
             />
-          ) : (
-            <MaterialCommunityIcons name="face-man-profile" size={28} color="white" />
-          )}
-        </Pressable>
-        <View style={{ flex: 1 }}>
-          <Text style={styles.name}>{displayName}</Text>
-          <Text style={styles.mail}>{user?.email}</Text>
-        </View>
-        <Pressable style={styles.edit} onPress={openEdit}>
-          <AntDesign name="edit" size={16} color={theme.primary} />
-          <Text style={styles.editText}>Editar</Text>
-        </Pressable>
-      </View>
 
-      {/* Resumen */}
-      <View style={styles.rowCards}>
-        <View style={styles.cardSmall}>
-          <Text style={styles.caption}>Saldo</Text>
-          <Text style={styles.amount}>{saldoFmt}</Text>
-        </View>
+            <ProfileListItem
+              icon={<MaterialCommunityIcons name="video-outline" size={22} color={theme.primary} />
+}            // opcional
+              title="Video"
+              subtitle="Ver (y reemplazar si eres admin)"
+              onPress={openVideo}
+            />
 
-        <Pressable style={[styles.cardSmall, styles.cardPrimary]} onPress={() => setModalVisible('deposit')}>
-          <Ionicons name="card-outline" size={18} color="white" />
-          <Text style={styles.cardPrimaryText}>Depositar</Text>
-        </Pressable>
+            <ProfileListItem
+              icon={<Ionicons name="shield-checkmark-outline" size={20} color={theme.primaryDark} />}
+              title="Verificación de cuenta"
+              subtitle="Identidad y documentos"
+              onPress={() => {}}
+            />
+            <ProfileListItem
+              icon={<Ionicons name="medkit-outline" size={20} color={theme.primaryDark} />}
+              title="Juego responsable"
+              subtitle="Límites y autoexclusión"
+              onPress={() => {}}
+            />
 
-        <Pressable style={[styles.cardSmall, styles.cardGhost]} onPress={() => setModalVisible('withdraw')}>
-          <Ionicons name="cash-outline" size={18} color={theme.primary} />
-          <Text style={styles.cardGhostText}>Retirar</Text>
-        </Pressable>
-      </View>
+            {isAdmin && (
+              <ProfileListItem
+                icon={<Ionicons name="create-outline" size={20} color={theme.primaryDark} />}
+                title="Crear apuesta"
+                subtitle="Publica un nuevo evento"
+                onPress={() => router.push('/main/(modals)/create-bet')}
+              />
+            )}
 
-      {/* Listado (decorativo) */}
-      <View style={{ paddingHorizontal: 16, gap: 10 }}>
-        <ListItem
-          icon={<Ionicons name="time-outline" size={20} color={theme.primaryDark} />}
-          title="Historial de apuestas"
-          subtitle="Revisa tus tickets y estados"
-          onPress={() => {}}
-        />
-        <ListItem
-          icon={<Ionicons name="shield-checkmark-outline" size={20} color={theme.primaryDark} />}
-          title="Verificación de cuenta"
-          subtitle="Identidad y documentos"
-          onPress={() => {}}
-        />
-        <ListItem
-          icon={<Ionicons name="medkit-outline" size={20} color={theme.primaryDark} />}
-          title="Juego responsable"
-          subtitle="Límites y autoexclusión"
-          onPress={() => {}}
-        />
-      </View>
+            {isAdmin && (
+              <ProfileListItem
+                icon={<Ionicons name="checkmark-circle-outline" size={20} color={theme.primaryDark} />}
+                title="Apuestas creadas"
+                subtitle="Revisa las apuestas que estan en curso"
+                onPress={() => router.push('/main/(modals)/manage-bets')}
+              />
+            )}
 
-      {/* Preferencias */}
-      <Text style={styles.sectionTitle}>Preferencias</Text>
-      <View style={{ paddingHorizontal: 16, gap: 10 }}>
-        <ToggleRow title="Notificaciones Push" value={pushOn} onValueChange={setPushOn} />
-        <ToggleRow title="Notificaciones por correo" value={emailOn} onValueChange={setEmailOn} />
-        <ToggleRow title="Modo oscuro" value={darkOn} onValueChange={onToggleDark} />
-      </View>
+          </View>
 
-      {/* Salir */}
-      <View style={{ padding: 16 }}>
-        <Pressable
-          style={styles.logout}
-          onPress={async () => {
-            try {
-              await logout();
-              router.replace('/(auth)/login');
-            } catch (e) {
-              console.log('Error al cerrar sesión:', e);
-            }
-          }}
-        >
-          <Ionicons name="log-out-outline" size={18} color="white" />
-          <Text style={styles.logoutText}>Cerrar sesión</Text>
-        </Pressable>
-      </View>
+          {/* Preferencias */}
+          <Text style={styles.sectionTitle}>Preferencias</Text>
+          <View style={{ paddingHorizontal: 16, gap: 10 }}>
+            <ToggleRow title="Notificaciones Push" value={pushOn} onValueChange={setPushOn} />
+            <ToggleRow title="Notificaciones por correo" value={emailOn} onValueChange={setEmailOn} />
+            <ToggleRow title="Modo oscuro" value={darkOn} onValueChange={onToggleDark} />
+          </View>
+
+          {/* Salir */}
+          <View style={{ padding: 16 }}>
+            <Pressable
+              style={styles.logout}
+              onPress={async () => {
+                try {
+                  await logout();
+                  router.replace('/(auth)/login');
+                } catch (e) {
+                  console.log('Error al cerrar sesión:', e);
+                }
+              }}
+            >
+              <Ionicons name="log-out-outline" size={18} color="white" />
+              <Text style={styles.logoutText}>Cerrar sesión</Text>
+            </Pressable>
+          </View>
+          </ScrollView>
+        </KeyboardAvoidingView>
 
       {/* ===== MODAL DE DEPÓSITO/RETIRO ===== */}
       <Modal visible={modalVisible !== null} transparent animationType="fade" onRequestClose={closeMoneyModal}>
@@ -309,7 +453,7 @@ export default function PerfilScreen() {
 
             <TextInput
               value={amountText}
-              onChangeText={setAmountText}
+              onChangeText={(t) => setAmountText(formatCOPInput(t))} 
               keyboardType="numeric"
               placeholder="0"
               placeholderTextColor={theme.subtext}
@@ -393,25 +537,38 @@ export default function PerfilScreen() {
 
 /* ------ helpers visuales ------ */
 /* ------ helpers visuales ------ */
-function ListItem({
-  icon, title, subtitle, onPress,
-}: {
-  icon: React.ReactNode; title: string; subtitle?: string; onPress: () => void;
-}) {
+
+
+function ProfileListItem({ 
+  icon, title, subtitle, right, onPress }: 
+  { 
+  icon: React.ReactNode;
+  title: string;
+  subtitle?: string;
+  right?: React.ReactNode;
+  onPress: () => void; }) {
   const { theme } = useTheme();
   const s = React.useMemo(() => makeStyles(theme), [theme]);
 
   return (
-    <Pressable style={s.item} onPress={onPress}>
+    <Pressable
+      onPress={onPress}
+      android_ripple={{ color: theme.primarySoft, borderless: false }}
+      style={({ pressed }) => [
+        s.item,
+        pressed && { transform: [{ scale: 0.98 }], opacity: 0.9 },
+      ]}
+    >
       <View style={s.itemIcon}>{icon}</View>
       <View style={{ flex: 1 }}>
         <Text style={s.itemTitle}>{title}</Text>
         {subtitle ? <Text style={s.itemSub}>{subtitle}</Text> : null}
       </View>
-      <AntDesign name="right" size={16} color={theme.subtext} />
+      {right ?? <AntDesign name="right" size={16} color={theme.subtext} />}
     </Pressable>
   );
 }
+
 
 function ToggleRow({
   title, value, onValueChange,

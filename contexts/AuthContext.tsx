@@ -10,6 +10,9 @@ import React, {
 } from 'react';
 import { supabase } from '../utils/supabase';
 import type { Session, User } from '@supabase/supabase-js';
+// 🔧 Nombre EXACTO del bucket de Storage
+const AVATAR_BUCKET = 'avatars'; // <- cámbialo si en tu proyecto el bucket tiene otro nombre (p.ej. 'avatar')
+
 
 /** ---- Tipos ---- **/
 export type Profile = {
@@ -24,6 +27,7 @@ export type Profile = {
   created_at?: string;
   updated_at?: string;
   avatar_url?: string | null;
+  role?: 'CLIENT' | 'ADMIN';
 };
 
 type RegisterPayload = {
@@ -34,6 +38,7 @@ type RegisterPayload = {
   gender?: string;
   birth_date?: string; // YYYY-MM-DD
   dark_mode?: boolean; // <-- agregamos dark_mode
+  role?: 'CLIENT' | 'ADMIN';
 };
 
 type UpdateProfilePayload = {
@@ -56,14 +61,21 @@ type AuthContextType = {
   logout: () => Promise<void>;
   getProfile: () => Promise<Profile>;
   updateProfile: (payload: UpdateProfilePayload) => Promise<Profile>;
-
-  deposit: (amount: number) => Promise<Profile>;
-  withdraw: (amount: number) => Promise<Profile>;
+  deposit: (amount: number, opts?: WalletOptions) => Promise<Profile>;
+  withdraw: (amount: number, opts?: WalletOptions) => Promise<Profile>;
   setDarkMode: (enabled: boolean) => Promise<Profile>; 
   uploadAvatar: (localUri: string) => Promise<void>;
 };
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
+
+type WalletOptions = {
+  source?: string;            // 'PROFILE' | 'COIN_FLIP' | 'SPORTS_BET' | ...
+  refId?: string | null;
+  meta?: Record<string, any>;
+  idempotencyKey?: string | null;
+  kind?: 'DEPOSIT' | 'REFUND' | 'WITHDRAW' | 'GAME' | 'BET';
+};
 
 /** ---- Helper: garantiza que exista/actualiza la fila de profiles tras login/registro ---- **/
 async function upsertProfileFromUser(
@@ -75,24 +87,24 @@ async function upsertProfileFromUser(
   const last_name = extra?.last_name ?? md.last_name ?? null;
   const gender = extra?.gender ?? md.gender ?? null;
   const birth_date = extra?.birth_date ?? md.birth_date ?? null;
+  const role = (extra?.role as 'CLIENT' | 'ADMIN' | undefined) ?? (md.role as 'CLIENT' | 'ADMIN' | undefined) ?? undefined;
 
-  // Nota: points tiene DEFAULT 0 en la BD, no lo enviamos.
-  const { error } = await supabase
-    .from('profiles')
-    .upsert(
-      {
-        id: u.id,
-        email: u.email,
-        name,
-        last_name,
-        gender,
-        birth_date,
-      },
-      { onConflict: 'id' }
-    );
+  const row: any = {
+    id: u.id,
+    email: u.email,
+    name,
+    last_name,
+    gender,
+    birth_date,
+  };
+  if (role !== undefined) {
+    row.role = role;
+  }
 
+  const { error } = await supabase.from('profiles').upsert(row, { onConflict: 'id' });
   if (error) console.log('[profiles upsert] error:', error);
 }
+
 
 
 /** ---- Provider ---- **/
@@ -162,15 +174,15 @@ export function AuthProvider({ children }: PropsWithChildren) {
   }, [user, fetchProfile]);
 
   const register = useCallback(async (payload: RegisterPayload) => {
-    const { email, password, name, last_name, gender, birth_date } = payload;
+    const { email, password, name, last_name, gender, birth_date, role } = payload;
     const { data, error } = await supabase.auth.signUp({
       email,
       password,
-      options: { data: { name, last_name, gender, birth_date } },
+      options: { data: { name, last_name, gender, birth_date, role } },
     });
     if (error) throw error;
     if (data.user) {
-      await upsertProfileFromUser(data.user, { name, last_name, gender, birth_date });
+      await upsertProfileFromUser(data.user, { name, last_name, gender, birth_date, role });
       const p = await fetchProfile(data.user.id);
       setProfile(p);
     }
@@ -220,66 +232,71 @@ export function AuthProvider({ children }: PropsWithChildren) {
     return updated;
   }, [user]);
 
-  /** --- Movimientos de saldo --- */
-  const deposit = useCallback(async (amount: number) => {
+ // deposit: ahora usa RPC atómico
+  const deposit = useCallback(async (amount: number, opts: WalletOptions = {}) => {
     if (!user) throw new Error('No hay usuario autenticado');
-    if (!(Number.isFinite(amount) && amount > 0)) {
-      throw new Error('El monto debe ser un número mayor que 0.');
-    }
+    if (!(Number.isFinite(amount) && amount > 0)) throw new Error('Monto inválido');
 
-    // 1) leer saldo actual
-    const current = await fetchProfile(user.id);
-    const newPoints = Number((current.points ?? 0) + amount);
+    const {
+      source = 'PROFILE',
+      refId = null,
+      meta = {},
+      idempotencyKey = null,
+      kind = 'DEPOSIT', // válido para direction IN
+    } = opts;
 
-    // 2) persistir
-    const { data, error } = await supabase
-      .from('profiles')
-      .update({ points: newPoints })
-      .eq('id', user.id)
-      .select()
-      .single();
-
+    const { data, error } = await supabase.rpc('wallet_deposit', {
+      p_amount: amount,
+      p_source: source,
+      p_ref_id: refId,
+      p_meta: meta,
+      p_idempotency_key: idempotencyKey,
+      p_kind: kind, // <-- requiere que en SQL ya tengas la versión con p_kind
+    });
     if (error) throw error;
 
-    const updated = { ...data, 
-      points: Number((data as any).points ?? 0),
-      dark_mode: Boolean((data as any).dark_mode ?? false), 
+    const updated = {
+      ...data,
+      points: Number((data as any)?.points ?? 0),
+      dark_mode: Boolean((data as any)?.dark_mode ?? false),
     } as Profile;
     setProfile(updated);
     return updated;
-  }, [user, fetchProfile]);
+  }, [user, supabase]);
 
-  const withdraw = useCallback(async (amount: number) => {
+
+  // withdraw: ahora usa RPC atómico
+  const withdraw = useCallback(async (amount: number, opts: WalletOptions = {}) => {
     if (!user) throw new Error('No hay usuario autenticado');
-    if (!(Number.isFinite(amount) && amount > 0)) {
-      throw new Error('El monto debe ser un número mayor que 0.');
-    }
+    if (!(Number.isFinite(amount) && amount > 0)) throw new Error('Monto inválido');
 
-    // 1) leer saldo actual
-    const current = await fetchProfile(user.id);
-    if (amount > current.points) {
-      throw new Error('Saldo insuficiente.');
-    }
-    const newPoints = Number(current.points - amount);
+    const {
+      source = 'PROFILE',
+      refId = null,
+      meta = {},
+      idempotencyKey = null,
+      kind = 'WITHDRAW', // válido para direction OUT
+    } = opts;
 
-    // 2) persistir
-    const { data, error } = await supabase
-      .from('profiles')
-      .update({ points: newPoints })
-      .eq('id', user.id)
-      .select()
-      .single();
-
+    const { data, error } = await supabase.rpc('wallet_withdraw', {
+      p_amount: amount,
+      p_source: source,
+      p_ref_id: refId,
+      p_meta: meta,
+      p_idempotency_key: idempotencyKey,
+      p_kind: kind, // <-- requiere que en SQL ya tengas la versión con p_kind
+    });
     if (error) throw error;
 
-    const updated = { 
-      ...data, 
-      points: Number((data as any).points ?? 0),
-      dark_mode: Boolean((data as any).dark_mode ?? false), 
+    const updated = {
+      ...data,
+      points: Number((data as any)?.points ?? 0),
+      dark_mode: Boolean((data as any)?.dark_mode ?? false),
     } as Profile;
     setProfile(updated);
     return updated;
-  }, [user, fetchProfile]);
+  }, [user, supabase]);
+
 
   //------ MODO OSCURO ------//
 
@@ -314,39 +331,82 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const uploadAvatar = useCallback(async (localUri: string) => {
   if (!user) throw new Error('No hay usuario autenticado');
 
-  const resp = await fetch(localUri);
-  const blob = await resp.blob();
+  try {
+    // 1) Descargar el archivo local y convertir a bytes
+    const resp = await fetch(localUri);
+    const ab = await resp.arrayBuffer();
+    const bytes = new Uint8Array(ab);
 
-  const ext = (blob.type?.split('/')[1] || 'jpg').split(';')[0];
-  const path = `${user.id}/${Date.now()}.${ext}`;
+    // 2) Determinar extensión y contentType seguros
+    const extFromUri = localUri.split('?')[0].split('.').pop()?.toLowerCase();
+    const ext = extFromUri && extFromUri.length <= 5 ? extFromUri : 'jpg';
+    const contentType =
+      ext === 'png' ? 'image/png'
+      : ext === 'webp' ? 'image/webp'
+      : 'image/jpeg'; // default seguro
 
-  const { data: up, error: upErr } = await supabase.storage
-    .from('avatars')
-    .upload(path, blob, {
-      contentType: blob.type || 'image/jpeg',
-      cacheControl: '3600',
-      upsert: true,
-    });
-  if (upErr) throw upErr;
+    // 3) Ruta única por usuario
+    const path = `${user.id}/${Date.now()}.${ext}`;
+    console.log('[avatar] upload path:', path, 'ctype:', contentType);
 
-  const { data: pub } = supabase.storage.from('avatars').getPublicUrl(up.path);
-  const publicUrl = pub?.publicUrl ?? null;
+    // 4) SUBIR a Storage
+    const { data: up, error: upErr } = await supabase.storage
+  .from(AVATAR_BUCKET)
+  .upload(path, bytes, { contentType, cacheControl: '3600', upsert: true });
 
-  const { data, error } = await supabase
-    .from('profiles')
-    .update({ avatar_url: publicUrl })
-    .eq('id', user.id)
-    .select()
-    .single();
-  if (error) throw error;
+if (upErr) {
+  console.log('[avatar] upload error:', upErr);
+  throw upErr;
+}
+console.log('[avatar] upload OK:', up?.path);
 
-  const updated = {
-    ...data,
-    points: Number((data as any).points ?? 0),
-    dark_mode: Boolean((data as any).dark_mode ?? false),
-  } as Profile;
+// 5) Intentar URL pública (si bucket es público)
+let finalUrl: string | null = null;
+const { data: pub } = supabase.storage.from(AVATAR_BUCKET).getPublicUrl(up!.path);
+if (pub?.publicUrl) {
+  finalUrl = pub.publicUrl;
+  console.log('[avatar] publicUrl:', finalUrl);
+}
 
-  setProfile(updated);
+// 5.b Fallback si el bucket NO es público: crear signed URL (1 año)
+if (!finalUrl) {
+  const { data: signed, error: signErr } = await supabase.storage
+    .from(AVATAR_BUCKET)
+    .createSignedUrl(up!.path, 60 * 60 * 24 * 365); // 1 año
+  if (signErr) {
+    console.log('[avatar] signedUrl error:', signErr);
+    throw new Error('No se pudo generar una URL para el avatar (pública ni firmada).');
+  }
+  finalUrl = signed.signedUrl;
+  console.log('[avatar] signedUrl:', finalUrl);
+}
+
+// 6) Guardar URL en la tabla profiles
+const { data, error } = await supabase
+  .from('profiles')
+  .update({ avatar_url: finalUrl })
+  .eq('id', user.id)
+  .select()
+  .single();
+
+if (error) {
+  console.log('[avatar] update profile error:', error);
+  throw error;
+}
+
+const updated = {
+  ...data,
+  points: Number((data as any).points ?? 0),
+  dark_mode: Boolean((data as any).dark_mode ?? false),
+} as Profile;
+
+setProfile(updated);
+console.log('[avatar] profile updated with URL');
+
+  } catch (e) {
+    console.log('[avatar] fatal error:', e);
+    throw e;
+  }
 }, [user]);
 
 

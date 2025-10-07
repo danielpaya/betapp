@@ -1,11 +1,11 @@
 // app/(auth)/login.tsx
 import React, { useState } from 'react';
 import {
-  Alert, Keyboard, KeyboardAvoidingView, Platform, Pressable,
-  SafeAreaView, StyleSheet, Text, TextInput, TouchableWithoutFeedback, View
+  Alert, Keyboard, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, TouchableWithoutFeedback, View
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useAuth } from '../../contexts/AuthContext';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 export default function LoginScreen() {
   const [email, setEmail] = useState('');

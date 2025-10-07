@@ -4,6 +4,8 @@ import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient } from '@supabase/supabase-js';
 import Constants from 'expo-constants';
+import 'react-native-url-polyfill/auto';
+
 
 function readEnv(name: string): string | undefined {
   return (

@@ -10,6 +10,7 @@ export type Theme = {
   divider: string;
   accent: string;
   danger: string;
+  coinbg: string;
   isDark: boolean;        // <- NUEVO
 };
 
@@ -25,6 +26,7 @@ export const lightTheme: Theme = {
   divider: '#E5E7EB',
   accent: '#F59E0B',
   danger: '#DC2626',
+  coinbg: '#EAB308',
   isDark: false,          // <- NUEVO
 };
 
@@ -40,5 +42,6 @@ export const darkTheme: Theme = {
   divider: '#1f2d46',
   accent: '#F59E0B',
   danger: '#F87171',
+  coinbg: '#977c0dff',
   isDark: true,           // <- NUEVO
 };
